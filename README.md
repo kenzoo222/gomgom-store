@@ -22,8 +22,10 @@ self-service password reset.
   when the API fails. `site/admin/index.html` is the admin UI (Arabic, mobile-first).
   `site/_headers` pins the HTML content type; `site/_routes.json` limits Functions to `/api/*`.
 - `functions/api/[[path]].js` — the whole API: public `GET /api/products` plus the admin routes
-  (`session`, `setup`, `login`, `logout`, `products`, `reorder`).
-- `migrations/0001_schema.sql`, `migrations/0002_seed.sql` — schema and the 11 original products.
+  (`session`, `setup`, `login`, `logout`, `products`, `reorder`, `orders`, `orders?format=csv`)
+  and the public `POST /api/orders`.
+- `migrations/0001_schema.sql`, `migrations/0002_seed.sql`, `migrations/0003_orders.sql` — schema,
+  the 11 original products, and the orders tables.
 - `wrangler.toml` — Pages config, output dir and the `DB` D1 binding.
 
 ## Auth model
@@ -35,6 +37,24 @@ account is created, and cannot be replayed. Sessions are an HMAC-signed, httpOnl
 SameSite=Lax cookie (7 days); the HMAC key lives in `app_config` (`session_secret`). Admin routes
 only answer on `gomgom-store.pages.dev` and localhost, and reject cross-origin writes. Failed
 logins are rate limited per IP.
+
+## Orders
+
+The public order form saves the order before WhatsApp opens: `POST /api/orders` (no auth)
+validates the customer fields, re-prices every line from `products` (a price sent by the browser is
+ignored when the product still exists), stores a snapshot of the items, and returns the order
+number the customer sees. The page fires that request with `keepalive` and a 3s abort, shows the
+done screen immediately and keeps exactly the same prefilled WhatsApp message, so a failed save
+never blocks the customer. Per-IP throttle: 8 orders / 10 minutes and 40 / day (`order_rate`).
+
+`/admin` now has two tabs: المنتجات (as before) and الطلبات — newest first, search by customer
+name, phone, order number or item text, filter by status and by Cairo date range, open one order to
+see its items and change its status (جديد / مؤكد / تم التسليم / ملغي), and download a CSV of every
+matching order (`GET /api/admin/orders?format=csv`, UTF-8 with BOM, one row per order, items in one
+readable column) that Excel opens with the Arabic intact.
+
+Tables `orders` and `order_rate` come from `migrations/0003_orders.sql`. `created_local` keeps the
+Cairo wall-clock time so the date filters match what the owner sees.
 
 ## Maintenance
 

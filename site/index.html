@@ -907,6 +907,40 @@ footer { margin-top: 3.5rem; padding-block: 1.5rem .5rem; }
     $('#wa-link').href = waUrl(msg);
   }
 
+  /* ---------- save the order in the dashboard first, without ever holding up the customer ---------- */
+  function saveOrder(o) {
+    if (!window.fetch) return;
+    var body = JSON.stringify({
+      code: o.code, name: o.name, phone: o.phone, email: o.email, address: o.address, pay: o.pay,
+      total: o.total,
+      items: o.lines.map(function (l) {
+        return { id: l.p.id, name: l.p.n.ar, price: priceOf(l.p), qty: l.qty };
+      })
+    });
+    function post() {
+      var ctl = (typeof AbortController === 'function') ? new AbortController() : null;
+      var timer = setTimeout(function () { if (ctl) ctl.abort(); }, 3000);
+      return fetch('/api/orders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: body,
+        keepalive: true,          /* survives the jump to WhatsApp */
+        cache: 'no-store',
+        signal: ctl ? ctl.signal : undefined
+      }).then(function (r) {
+        clearTimeout(timer);
+        return !!r.ok;
+      }).catch(function () {
+        clearTimeout(timer);
+        return false;
+      });
+    }
+    /* one quiet retry, then let it go: WhatsApp is the real hand-off */
+    post().then(function (ok) {
+      if (!ok) setTimeout(post, 1500);
+    });
+  }
+
   $('#order-form').addEventListener('submit', function (e) {
     e.preventDefault();
     var r = validate();
@@ -916,6 +950,7 @@ footer { margin-top: 3.5rem; padding-block: 1.5rem .5rem; }
     o.lines = lines();
     o.total = grandTotal();
     current = o;
+    saveOrder(o);
     fillDone(o);
     $('#copy-status').textContent = '';
     $('#checkout').hidden = true;

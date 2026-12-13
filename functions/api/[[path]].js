@@ -1,6 +1,7 @@
 // GomGom Store API — Cloudflare Pages Functions + D1
 // Public: GET /api/products
-// Admin:  /api/admin/session | setup | login | logout | products | reorder
+// Orders: POST /api/orders (public capture)
+// Admin:  /api/admin/session | setup | login | logout | products | reorder | orders | orders?format=csv
 
 const SESSION_COOKIE = 'gg_admin';
 const SESSION_TTL = 7 * 24 * 60 * 60; // 7 days, seconds
@@ -8,6 +9,14 @@ const PBKDF2_ITER = 100000;
 const ADMIN_HOSTS = ['gomgom-store.pages.dev', 'localhost', '127.0.0.1'];
 const MAX_FAILS = 10;
 const FAIL_WINDOW = 15 * 60; // seconds
+
+const ORDER_STATUSES = ['new', 'confirmed', 'delivered', 'cancelled'];
+const ORDER_STATUS_AR = { new: 'جديد', confirmed: 'مؤكد', delivered: 'تم التسليم', cancelled: 'ملغي' };
+const PAY_AR = { cash: 'كاش', instapay: 'انستاباي', wallet: 'محفظة إلكترونية' };
+const ORDER_RATE_WINDOW = 10 * 60; // seconds
+const ORDER_RATE_MAX = 8;          // orders per IP per window
+const ORDER_RATE_DAY_MAX = 40;     // orders per IP per day
+const MAX_ORDER_LINES = 30;
 
 const IMAGES = [
   'img/gg-01.jpg', 'img/gg-02.jpg', 'img/gg-03.jpg', 'img/gg-04.jpg',
@@ -330,6 +339,200 @@ async function handleReorder(request, env) {
   return json({ ok: true, order: ids });
 }
 
+/* ---------------- orders ---------------- */
+function normPhone(raw) {
+  let d = String(raw == null ? '' : raw).replace(/[\u0660-\u0669]/g, c => String(c.charCodeAt(0) - 1632)).replace(/\D/g, '');
+  if (d.indexOf('0020') === 0) d = d.slice(4);
+  if (d.length === 12 && d.indexOf('20') === 0) d = '0' + d.slice(2);
+  if (d.length === 10 && d.charAt(0) === '1') d = '0' + d;
+  return /^01[0125]\d{8}$/.test(d) ? d : '';
+}
+// "2026-12-13 14:05" in Cairo wall-clock time: what the owner sees, and what date filters compare
+function cairoStamp(d) {
+  const p = {};
+  for (const x of new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hour12: false
+  }).formatToParts(d)) p[x.type] = x.value;
+  const hh = p.hour === '24' ? '00' : p.hour;
+  return `${p.year}-${p.month}-${p.day} ${hh}:${p.minute}`;
+}
+function orderCode() {
+  return 'GG-' + Date.now().toString(36).slice(-5).toUpperCase() + randomHex(1).toUpperCase();
+}
+function csvCell(v) {
+  const s = String(v == null ? '' : v);
+  return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+function orderFilters(url) {
+  const q = clean(url.searchParams.get('q'), 60);
+  const status = clean(url.searchParams.get('status'), 20);
+  const from = clean(url.searchParams.get('from'), 10);
+  const to = clean(url.searchParams.get('to'), 10);
+  const where = [], args = [];
+  if (q) {
+    const like = '%' + q + '%';
+    const ors = ['customer_name LIKE ?', 'order_no LIKE ?', 'items_summary LIKE ?'];
+    args.push(like, like, like);
+    const digits = q.replace(/\D/g, '');
+    if (digits.length >= 3) { ors.push('phone LIKE ?'); args.push('%' + digits + '%'); }
+    where.push('(' + ors.join(' OR ') + ')');
+  }
+  if (ORDER_STATUSES.indexOf(status) >= 0) { where.push('status = ?'); args.push(status); }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(from)) { where.push('created_local >= ?'); args.push(from + ' 00:00'); }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(to)) { where.push('created_local <= ?'); args.push(to + ' 23:59'); }
+  return { where, args };
+}
+
+// POST /api/orders — public, no auth: the shop's own order form calls this before WhatsApp.
+async function handleOrderCreate(request, env) {
+  if (Number(request.headers.get('content-length') || 0) > 20000) return fail(413, 'too_large');
+  let body;
+  try { body = await request.json(); } catch { return fail(400, 'bad_json'); }
+  if (!body || typeof body !== 'object') return fail(400, 'bad_json');
+
+  const name = clean(body.name, 80);
+  const phone = normPhone(body.phone);
+  const emailRaw = clean(body.email, 190).toLowerCase();
+  const email = validEmail(emailRaw) ? emailRaw : '';
+  const address = clean(body.address, 300);
+  const pay = ['cash', 'instapay', 'wallet'].indexOf(clean(body.pay, 10)) >= 0 ? clean(body.pay, 10) : 'cash';
+  const rawItems = Array.isArray(body.items) ? body.items.slice(0, MAX_ORDER_LINES) : [];
+
+  const errs = [];
+  if (name.length < 3) errs.push('name');
+  if (!phone) errs.push('phone');
+  if (address.length < 8) errs.push('address');
+  if (!rawItems.length) errs.push('items');
+  if (errs.length) return json({ ok: false, error: 'invalid', fields: errs }, 400);
+
+  // prices come from the catalogue, never from the browser
+  const ids = rawItems.map(it => clean(it && it.id, 40)).filter(Boolean);
+  const known = {};
+  if (ids.length) {
+    const ph = ids.map(() => '?').join(',');
+    const { results } = await env.DB.prepare(
+      `SELECT id, name_ar, price FROM products WHERE id IN (${ph})`
+    ).bind(...ids).all();
+    for (const r of results || []) known[r.id] = r;
+  }
+  const items = [];
+  for (const it of rawItems) {
+    const id = clean(it && it.id, 40);
+    const qty = Math.max(1, Math.min(99, Math.round(Number(it && it.qty) || 1)));
+    const k = known[id];
+    const price = k && k.price > 0 ? k.price : toPrice(it && it.price);
+    const nm = (k && k.name_ar) || clean(it && it.name, 80);
+    if (!price || !nm) continue;
+    items.push({ id, name: nm, price, qty, line: price * qty });
+  }
+  if (!items.length) return json({ ok: false, error: 'invalid', fields: ['items'] }, 400);
+
+  const total = items.reduce((a, i) => a + i.line, 0);
+  const count = items.reduce((a, i) => a + i.qty, 0);
+  const summary = items.map(i => i.name + ' ×' + i.qty).join('، ');
+
+  const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+  const now = Math.floor(Date.now() / 1000);
+  const recent = await env.DB.prepare('SELECT COUNT(*) AS n FROM order_rate WHERE ip = ? AND ts > ?')
+    .bind(ip, now - ORDER_RATE_WINDOW).first();
+  if (recent && recent.n >= ORDER_RATE_MAX) return fail(429, 'too_many_orders');
+  const daily = await env.DB.prepare('SELECT COUNT(*) AS n FROM order_rate WHERE ip = ? AND ts > ?')
+    .bind(ip, now - 86400).first();
+  if (daily && daily.n >= ORDER_RATE_DAY_MAX) return fail(429, 'too_many_orders');
+
+  const createdAt = new Date().toISOString().replace(/\.\d+Z$/, 'Z');
+  const stamp = cairoStamp(new Date());
+  let code = clean(body.code, 20).toUpperCase();
+  if (!/^GG-[A-Z0-9]{3,12}$/.test(code)) code = orderCode();
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await env.DB.prepare(
+        `INSERT INTO orders (order_no, customer_name, phone, email, address, payment,
+           items_json, items_summary, items_count, total, status, created_at, created_local)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)`
+      ).bind(code, name, phone, email, address, pay, JSON.stringify(items), summary, count, total, createdAt, stamp).run();
+      await env.DB.prepare('INSERT INTO order_rate (ip, ts) VALUES (?, ?)').bind(ip, now).run();
+      await env.DB.prepare('DELETE FROM order_rate WHERE ts < ?').bind(now - 172800).run();
+      return json({ ok: true, order_no: code, total, items: count, created_local: stamp });
+    } catch (e) {
+      code = orderCode(); // number already taken: take a fresh one
+    }
+  }
+  return fail(500, 'order_not_saved');
+}
+
+// GET /api/admin/orders — newest first, optional search / status / date range
+async function adminOrders(env, url) {
+  const { where, args } = orderFilters(url);
+  const sql = `SELECT order_no, customer_name, phone, email, address, payment, items_json,
+      items_summary, items_count, total, status, created_at, created_local
+    FROM orders ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+    ORDER BY created_at DESC, id DESC LIMIT 200`;
+  const { results } = await env.DB.prepare(sql).bind(...args).all();
+  const orders = (results || []).map(r => {
+    let items = [];
+    try { items = JSON.parse(r.items_json) || []; } catch { items = []; }
+    return {
+      order_no: r.order_no, name: r.customer_name, phone: r.phone, email: r.email || '',
+      address: r.address || '', payment: r.payment || '', items, summary: r.items_summary,
+      count: r.items_count, total: r.total, status: r.status,
+      created_at: r.created_at, created_local: r.created_local
+    };
+  });
+  const counts = { all: 0, new: 0, confirmed: 0, delivered: 0, cancelled: 0 };
+  const c = await env.DB.prepare('SELECT status, COUNT(*) AS n FROM orders GROUP BY status').all();
+  for (const row of c.results || []) {
+    if (counts[row.status] !== undefined) counts[row.status] = row.n;
+    counts.all += row.n;
+  }
+  return json({ ok: true, count: orders.length, orders, counts });
+}
+
+// GET /api/admin/orders?format=csv — every matching order, UTF-8 BOM so Excel reads Arabic
+async function adminOrdersCsv(env, url) {
+  const { where, args } = orderFilters(url);
+  const sql = `SELECT order_no, created_local, customer_name, phone, email, address, payment,
+      items_summary, items_count, total, status
+    FROM orders ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+    ORDER BY created_at DESC, id DESC LIMIT 5000`;
+  const { results } = await env.DB.prepare(sql).bind(...args).all();
+  const head = ['رقم الأوردر', 'التاريخ', 'الاسم', 'الموبايل', 'الإيميل', 'العنوان',
+    'طريقة الدفع', 'المنتجات', 'عدد القطع', 'الإجمالي (ج.م)', 'الحالة'];
+  const lines = [head.map(csvCell).join(',')];
+  for (const r of results || []) {
+    lines.push([
+      r.order_no, r.created_local, r.customer_name, r.phone, r.email || '', r.address || '',
+      PAY_AR[r.payment] || r.payment || '', r.items_summary, r.items_count, r.total,
+      ORDER_STATUS_AR[r.status] || r.status
+    ].map(csvCell).join(','));
+  }
+  const day = new Date().toISOString().slice(0, 10);
+  return new Response('\uFEFF' + lines.join('\r\n') + '\r\n', {
+    status: 200,
+    headers: {
+      'content-type': 'text/csv; charset=utf-8',
+      'content-disposition': `attachment; filename="gomgom-orders-${day}.csv"`,
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff'
+    }
+  });
+}
+
+// PATCH /api/admin/orders/:no — move one order along
+async function handleOrderStatus(request, env, no) {
+  let body;
+  try { body = await request.json(); } catch { return fail(400, 'bad_json'); }
+  const status = clean(body.status, 20).toLowerCase();
+  if (ORDER_STATUSES.indexOf(status) < 0) return fail(400, 'bad_status');
+  const res = await env.DB.prepare(
+    "UPDATE orders SET status = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE order_no = ?"
+  ).bind(status, no).run();
+  if (!res.meta || res.meta.changes === 0) return fail(404, 'not_found');
+  return json({ ok: true, order_no: no, status });
+}
+
 /* ---------------- router ---------------- */
 export async function onRequest(context) {
   const { request, env, params } = context;
@@ -344,6 +547,11 @@ export async function onRequest(context) {
   try {
     if (segs.length === 1 && segs[0] === 'products' && method === 'GET') {
       return await publicProducts(env);
+    }
+
+    // public order capture from the shop's order form (no auth, rate limited)
+    if (segs.length === 1 && segs[0] === 'orders' && method === 'POST') {
+      return await handleOrderCreate(request, env);
     }
 
     if (segs[0] !== 'admin') return fail(404, 'not_found');
@@ -382,6 +590,16 @@ export async function onRequest(context) {
       if (segs.length === 3 && method === 'DELETE') return await handleDelete(env, clean(segs[2], 40));
     }
     if (action === 'reorder' && method === 'POST') return await handleReorder(request, env);
+
+    if (action === 'orders') {
+      if (segs.length === 2 && method === 'GET') {
+        if (url.searchParams.get('format') === 'csv') return await adminOrdersCsv(env, url);
+        return await adminOrders(env, url);
+      }
+      if (segs.length === 3 && (method === 'PATCH' || method === 'PUT')) {
+        return await handleOrderStatus(request, env, clean(segs[2], 20).toUpperCase());
+      }
+    }
 
     return fail(404, 'not_found');
   } catch (err) {
