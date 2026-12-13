@@ -143,6 +143,7 @@ svg[hidden] { display: none; }
 .card h3 { font-size: 1.15rem; font-weight: 600; }
 .card .tag { color: var(--muted); font-size: .9rem; }
 .card .price { margin-top: .4rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+.card .price .was { margin-inline-start: .5rem; color: var(--muted); font-weight: 400; font-size: .9rem; text-decoration: line-through; }
 .card .btn { margin-top: .75rem; padding: .55rem .75rem; font-size: .95rem; }
 .card .btn.in-cart { background: transparent; color: var(--accent); border-color: var(--accent); }
 
@@ -682,11 +683,12 @@ footer { margin-top: 3.5rem; padding-block: 1.5rem .5rem; }
   } catch (e) {}
   function persist() { try { localStorage.setItem('gomgom-cart', JSON.stringify(cart)); } catch (e) {} }
 
+  function priceOf(p) { return p && p.price > 0 ? p.price : PRICE; }
   function lines() {
     return Object.keys(cart).map(function (id) {
       var p = byId(id);
-      return { p: p, qty: cart[id], total: PRICE * cart[id] };
-    });
+      return { p: p, qty: cart[id], total: priceOf(p) * cart[id] };
+    }).filter(function (l) { return !!l.p; });
   }
   function grandTotal() { return lines().reduce(function (s, l) { return s + l.total; }, 0); }
 
@@ -719,14 +721,57 @@ footer { margin-top: 3.5rem; padding-block: 1.5rem .5rem; }
 
   /* ---------- products ---------- */
   var grid = $('#products');
+  function esc(v) {
+    return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
   function renderProducts() {
     grid.innerHTML = PRODUCTS.map(function (p) {
+      var nm = (p.n && (p.n[lang] || p.n.ar)) || '';
+      var tg = (p.g && (p.g[lang] || p.g.ar)) || '';
+      var price = priceOf(p);
+      var was = p.old && p.old > price ? '<span class="was">' + fmt(p.old) + '</span>' : '';
       return '<article class="card">' +
-        '<div class="media"><img src="' + p.img + '" alt="' + p.n[lang] + '" width="400" height="400" loading="lazy"></div>' +
-        '<div class="body"><h3>' + p.n[lang] + '</h3><span class="tag">' + p.g[lang] + '</span>' +
-        '<span class="price">' + fmt(PRICE) + '</span>' +
-        '<button class="btn" type="button" data-add="' + p.id + '">' + t('add') + '</button></div></article>';
+        '<div class="media"><img src="' + esc(p.img) + '" alt="' + esc(nm) + '" width="400" height="400" loading="lazy"></div>' +
+        '<div class="body"><h3>' + esc(nm) + '</h3>' + (tg ? '<span class="tag">' + esc(tg) + '</span>' : '') +
+        '<span class="price">' + fmt(price) + was + '</span>' +
+        '<button class="btn" type="button" data-add="' + esc(p.id) + '">' + t('add') + '</button></div></article>';
     }).join('');
+  }
+
+  /* ---------- live catalogue: /api/products, with the built-in list as fallback ---------- */
+  function mapApi(list) {
+    var out = [];
+    (list || []).forEach(function (r) {
+      if (!r || !r.id || !r.image) return;
+      var nm = { ar: (r.name && r.name.ar) || '', en: (r.name && r.name.en) || '' };
+      var ds = { ar: (r.desc && r.desc.ar) || '', en: (r.desc && r.desc.en) || '' };
+      if (!nm.ar && !nm.en) return;
+      if (!nm.en) nm.en = nm.ar;
+      if (!nm.ar) nm.ar = nm.en;
+      out.push({
+        id: String(r.id), img: String(r.image), n: nm, g: ds,
+        price: Number(r.price) || 0, old: Number(r.oldPrice) || 0
+      });
+    });
+    return out;
+  }
+  function loadCatalogue() {
+    if (!window.fetch) return;
+    fetch('/api/products', { headers: { Accept: 'application/json' }, cache: 'no-store' })
+      .then(function (r) { if (!r.ok) throw new Error('http ' + r.status); return r.json(); })
+      .then(function (data) {
+        var list = mapApi(data && data.products);
+        if (!list.length) return;
+        PRODUCTS = list;
+        var dropped = false;
+        Object.keys(cart).forEach(function (id) { if (!byId(id)) { delete cart[id]; dropped = true; } });
+        if (dropped) persist();
+        renderProducts();
+        renderCart();
+      })
+      .catch(function () { /* offline or API down: the built-in list stays on screen */ });
   }
 
   /* ---------- cart render ---------- */
@@ -928,6 +973,7 @@ footer { margin-top: 3.5rem; padding-block: 1.5rem .5rem; }
   });
 
   applyLang();
+  loadCatalogue();
 })();
 </script>
 

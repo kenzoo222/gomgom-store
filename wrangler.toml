@@ -1,0 +1,8 @@
+name = "gomgom-store"
+compatibility_date = "2026-12-12"
+pages_build_output_dir = "site"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "gomgom-db"
+database_id = "9e686002-7364-41a5-90ac-9149f1a8871a"
