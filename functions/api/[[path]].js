@@ -24,6 +24,11 @@ const IMAGES = [
   'img/gg-09.jpg', 'img/gg-10.jpg', 'img/gg-11.jpg'
 ];
 
+// Uploaded images live in D1 and are served from /api/img/<sha256>.<ext>.
+const UPLOAD_DIR = 'api/img/';
+const UPLOAD_ID = /^[0-9a-f]{64}\.(jpg|png|webp)$/;
+const MAX_IMAGE_BYTES = 1024 * 1024;
+
 const enc = new TextEncoder();
 
 /* ---------------- small helpers ---------------- */
@@ -144,9 +149,13 @@ function toPrice(v) {
 function validEmail(v) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(v) && v.length <= 190;
 }
+function isUploadedImage(v) {
+  return typeof v === 'string' && v.indexOf(UPLOAD_DIR) === 0 && UPLOAD_ID.test(v.slice(UPLOAD_DIR.length));
+}
 function pickImage(v) {
-  const img = clean(v, 60);
-  return IMAGES.indexOf(img) >= 0 ? img : null;
+  const img = clean(v, 120);
+  if (IMAGES.indexOf(img) >= 0) return img;
+  return isUploadedImage(img) ? img : null;
 }
 function buildProductInput(body, partial) {
   const out = {};
@@ -318,12 +327,15 @@ async function handleUpdate(request, env, id) {
   await env.DB.prepare(`UPDATE products SET ${sets}, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id = ?`)
     .bind(...vals, id).run();
   const row = await env.DB.prepare('SELECT * FROM products WHERE id = ?').bind(id).first();
+  if (existing.image !== row.image) await dropImage(env, existing.image);
   return json({ ok: true, product: row });
 }
 
 async function handleDelete(env, id) {
+  const existing = await env.DB.prepare('SELECT image FROM products WHERE id = ?').bind(id).first();
   const res = await env.DB.prepare('DELETE FROM products WHERE id = ?').bind(id).run();
   if (!res.meta || res.meta.changes === 0) return fail(404, 'not_found');
+  if (existing) await dropImage(env, existing.image);
   return json({ ok: true, deleted: id });
 }
 
@@ -533,6 +545,73 @@ async function handleOrderStatus(request, env, no) {
   return json({ ok: true, order_no: no, status });
 }
 
+/* ---------------- uploaded images ---------------- */
+function imageExt(bytes) {
+  if (bytes.length > 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'jpg';
+  if (bytes.length > 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
+      bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a) return 'png';
+  if (bytes.length > 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+      bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return 'webp';
+  return null;
+}
+
+// POST /api/admin/upload — the panel sends one already-shrunk image as multipart/form-data.
+async function handleUpload(request, env) {
+  if (!/^multipart\/form-data/i.test(request.headers.get('content-type') || '')) return fail(400, 'bad_type');
+  if (Number(request.headers.get('content-length') || 0) > MAX_IMAGE_BYTES + 262144) return fail(413, 'too_large');
+  let form;
+  try { form = await request.formData(); } catch { return fail(400, 'bad_body'); }
+  const file = form.get('file');
+  if (!file || typeof file === 'string' || typeof file.arrayBuffer !== 'function') return fail(400, 'missing_file');
+  if (file.size > MAX_IMAGE_BYTES) return fail(413, 'too_large');
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const ext = imageExt(bytes);
+  if (!ext) return fail(415, 'bad_type');
+  const id = toHex(await crypto.subtle.digest('SHA-256', bytes)) + '.' + ext;
+  const mime = ext === 'jpg' ? 'image/jpeg' : 'image/' + ext;
+  await env.DB.prepare(
+    'INSERT OR IGNORE INTO images (id, mime, bytes, size, created_at) VALUES (?, ?, ?, ?, ?)'
+  ).bind(id, mime, bytes, bytes.length, Math.floor(Date.now() / 1000)).run();
+  await sweepImages(env);
+  return json({ ok: true, path: UPLOAD_DIR + id, size: bytes.length });
+}
+
+// A photo the shop no longer points at is dropped once it has been unused for a day.
+async function sweepImages(env) {
+  const cutoff = Math.floor(Date.now() / 1000) - 86400;
+  try {
+    await env.DB.prepare(
+      "DELETE FROM images WHERE created_at < ? AND id NOT IN " +
+      "(SELECT substr(image, 9) FROM products WHERE image LIKE 'api/img/%')"
+    ).bind(cutoff).run();
+  } catch { /* housekeeping only, never blocks an upload */ }
+}
+
+async function dropImage(env, ref) {
+  if (!isUploadedImage(ref)) return;
+  const id = ref.slice(UPLOAD_DIR.length);
+  const used = await env.DB.prepare('SELECT 1 FROM products WHERE image = ? LIMIT 1').bind(ref).first();
+  if (!used) await env.DB.prepare('DELETE FROM images WHERE id = ?').bind(id).run();
+}
+
+// GET /api/img/<id> — public. The id is the content hash, so it never changes.
+async function serveImage(env, id, method) {
+  if (!UPLOAD_ID.test(id)) return fail(404, 'not_found');
+  const row = await env.DB.prepare('SELECT mime, bytes FROM images WHERE id = ?').bind(id).first();
+  if (!row) return fail(404, 'not_found');
+  const bytes = row.bytes instanceof ArrayBuffer ? new Uint8Array(row.bytes) : new Uint8Array(row.bytes);
+  return new Response(method === 'HEAD' ? null : bytes, {
+    status: 200,
+    headers: {
+      'content-type': row.mime,
+      'content-length': String(bytes.length),
+      'cache-control': 'public, max-age=31536000, immutable',
+      'x-content-type-options': 'nosniff',
+      'access-control-allow-origin': '*'
+    }
+  });
+}
+
 /* ---------------- router ---------------- */
 export async function onRequest(context) {
   const { request, env, params } = context;
@@ -552,6 +631,10 @@ export async function onRequest(context) {
     // public order capture from the shop's order form (no auth, rate limited)
     if (segs.length === 1 && segs[0] === 'orders' && method === 'POST') {
       return await handleOrderCreate(request, env);
+    }
+
+    if (segs.length === 2 && segs[0] === 'img' && (method === 'GET' || method === 'HEAD')) {
+      return await serveImage(env, segs[1], method);
     }
 
     if (segs[0] !== 'admin') return fail(404, 'not_found');
@@ -590,6 +673,8 @@ export async function onRequest(context) {
       if (segs.length === 3 && method === 'DELETE') return await handleDelete(env, clean(segs[2], 40));
     }
     if (action === 'reorder' && method === 'POST') return await handleReorder(request, env);
+
+    if (action === 'upload' && segs.length === 2 && method === 'POST') return await handleUpload(request, env);
 
     if (action === 'orders') {
       if (segs.length === 2 && method === 'GET') {

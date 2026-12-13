@@ -158,6 +158,8 @@ a { color: var(--accent); }
 .pick[aria-pressed="true"] { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 30%, transparent); }
 .pick .tick { position: absolute; inset-block-start: 4px; inset-inline-start: 4px; width: 20px; height: 20px; border-radius: 999px; background: var(--accent); color: var(--accent-ink); font-size: 12px; line-height: 20px; text-align: center; display: none; }
 .pick[aria-pressed="true"] .tick { display: block; }
+.upload-row { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-top: .6rem; }
+.upload-row .hint { margin: 0; }
 
 /* tabs */
 .tabs { display: flex; gap: .3rem; background: var(--surface-2); border: 1px solid var(--line); border-radius: 12px; padding: .3rem; margin: .25rem 0 .9rem; }
@@ -384,8 +386,13 @@ a { color: var(--accent); }
       </div>
       <div class="field">
         <label>الصورة</label>
-        <span class="hint">اختار صورة من صور المتجر.</span>
+        <span class="hint">اختار صورة من صور المتجر، أو ارفع صورة من جهازك.</span>
         <div class="picker" id="picker" role="group" aria-label="صور المنتجات"></div>
+        <div class="upload-row">
+          <button class="btn ghost small" type="button" id="upload-photo">⬆ ارفع صورة من جهازك</button>
+          <input id="photo-file" type="file" accept="image/*" hidden>
+          <span class="hint" id="upload-note" role="status" hidden></span>
+        </div>
       </div>
       <div class="field" id="visible-field">
         <label for="f-visible">ظاهر في الموقع</label>
@@ -829,7 +836,11 @@ a { color: var(--accent); }
     $('#f-price').value = p ? p.price : '';
     $('#f-old').value = p && p.old_price ? p.old_price : '';
     $('#f-visible').checked = p ? !!p.visible : true;
-    renderPicker(p ? p.image : (state.images[0] || ''));
+    var picked = p ? p.image : (state.images[0] || '');
+    renderPicker(picked);
+    if (picked && state.images.indexOf(picked) < 0) showUploaded(picked);
+    $('#upload-note').hidden = true;
+    $('#upload-note').textContent = '';
     $('#sheet').hidden = false;
     document.body.style.overflow = 'hidden';
     $('#f-name-ar').focus();
@@ -852,6 +863,101 @@ a { color: var(--accent); }
     Array.prototype.forEach.call($('#picker').children, function (c) { c.setAttribute('aria-pressed', 'false'); });
     b.setAttribute('aria-pressed', 'true');
   });
+  /* ---------- a photo from the phone or the computer ---------- */
+  var MAX_SIDE = 1600, TARGET_BYTES = 700000, HARD_BYTES = 1048576;
+  function toBlob(canvas, quality) {
+    return new Promise(function (resolve, reject) {
+      canvas.toBlob(function (b) { b ? resolve(b) : reject(new Error('encode')); }, 'image/jpeg', quality);
+    });
+  }
+  function decode(file) {
+    function fallback() {
+      return new Promise(function (resolve, reject) {
+        var url = URL.createObjectURL(file), im = new Image();
+        im.onload = function () { URL.revokeObjectURL(url); resolve(im); };
+        im.onerror = function () { URL.revokeObjectURL(url); reject(new Error('decode')); };
+        im.src = url;
+      });
+    }
+    if (window.createImageBitmap) return createImageBitmap(file).catch(fallback);
+    return fallback();
+  }
+  function shrink(file) {
+    return decode(file).then(function (src) {
+      var w = src.width || src.naturalWidth, h = src.height || src.naturalHeight;
+      if (!w || !h) throw new Error('decode');
+      var scale = Math.min(1, MAX_SIDE / Math.max(w, h));
+      var canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(w * scale));
+      canvas.height = Math.max(1, Math.round(h * scale));
+      var ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(src, 0, 0, canvas.width, canvas.height);
+      var quality = 0.86;
+      return toBlob(canvas, quality).then(function step(blob) {
+        if (blob.size <= TARGET_BYTES || quality <= 0.5) return blob;
+        quality -= 0.1;
+        return toBlob(canvas, quality).then(step);
+      });
+    });
+  }
+  function prepare(file) {
+    var plain = /^image\/(jpeg|png|webp)$/i.test(file.type);
+    if (plain && file.size <= 500000) return Promise.resolve(file);
+    return shrink(file).catch(function () {
+      if (plain) return file;
+      throw new Error('bad_type');
+    });
+  }
+  function showUploaded(path) {
+    var old = $('#picker').querySelector('[data-uploaded="1"]');
+    if (old) old.parentNode.removeChild(old);
+    Array.prototype.forEach.call($('#picker').children, function (c) { c.setAttribute('aria-pressed', 'false'); });
+    var b = document.createElement('button');
+    b.className = 'pick';
+    b.type = 'button';
+    b.setAttribute('data-img', path);
+    b.setAttribute('data-uploaded', '1');
+    b.setAttribute('aria-pressed', 'true');
+    b.innerHTML = '<img src="/' + esc(path) + '" alt=""><span class="tick">✓</span>';
+    $('#picker').insertBefore(b, $('#picker').firstChild);
+  }
+  function uploadPhoto(file) {
+    var note = $('#upload-note'), btn = $('#upload-photo');
+    note.hidden = false;
+    note.textContent = 'بنجهّز الصورة…';
+    btn.disabled = true;
+    return prepare(file).then(function (body) {
+      if (body.size > HARD_BYTES) throw new Error('too_large');
+      note.textContent = 'بنرفع الصورة…';
+      var form = new FormData();
+      form.append('file', body, body === file ? (file.name || 'photo.jpg') : 'photo.jpg');
+      return fetch('/api/admin/upload', { method: 'POST', body: form, credentials: 'same-origin' })
+        .then(function (r) {
+          return r.json().catch(function () { return {}; }).then(function (d) {
+            if (!r.ok) throw new Error((d && d.error) || 'unavailable');
+            return d;
+          });
+        });
+    }).then(function (data) {
+      showUploaded(data.path);
+      note.textContent = 'اترفعت الصورة ✓';
+    }).catch(function (err) {
+      var code = err && err.message;
+      note.textContent = code === 'too_large' ? 'الصورة كبيرة أوي. جرّب صورة أصغر.'
+        : code === 'bad_type' ? 'الصيغة مش مدعومة. جرّب صورة JPG أو PNG.'
+        : code === 'session' || code === 'auth_required' ? 'الجلسة انتهت. سجّل الدخول تاني.'
+        : 'مش عارفين نرفع الصورة. جرّب تاني.';
+    }).then(function () { btn.disabled = false; });
+  }
+  $('#upload-photo').addEventListener('click', function () { $('#photo-file').click(); });
+  $('#photo-file').addEventListener('change', function (e) {
+    var file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (file) uploadPhoto(file);
+  });
+
   $('#sheet-close').addEventListener('click', closeSheet);
   $('#sheet-cancel').addEventListener('click', closeSheet);
   $('#add-btn').addEventListener('click', function () { openSheet(null); });
