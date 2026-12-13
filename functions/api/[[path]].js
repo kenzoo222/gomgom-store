@@ -28,6 +28,7 @@ const IMAGES = [
 const UPLOAD_DIR = 'api/img/';
 const UPLOAD_ID = /^[0-9a-f]{64}\.(jpg|png|webp)$/;
 const MAX_IMAGE_BYTES = 1024 * 1024;
+const MAX_COLORS = 12;
 
 const enc = new TextEncoder();
 
@@ -157,6 +158,25 @@ function pickImage(v) {
   if (IMAGES.indexOf(img) >= 0) return img;
   return isUploadedImage(img) ? img : null;
 }
+// A colour is an Arabic name plus an optional photo of its own (null = use the product photo).
+function buildColorsInput(v) {
+  if (!Array.isArray(v)) return null;
+  const out = [];
+  const seen = {};
+  for (const raw of v.slice(0, MAX_COLORS)) {
+    if (!raw || typeof raw !== 'object') continue;
+    const name_ar = clean(raw.name_ar, 40);
+    if (!name_ar) continue;
+    const key = name_ar.toLowerCase();
+    if (seen[key]) continue;
+    seen[key] = 1;
+    let image = null;
+    if (raw.image != null && raw.image !== '') image = pickImage(raw.image);
+    out.push({ id: clean(raw.id, 24), name_ar, name_en: clean(raw.name_en, 40), image });
+  }
+  return out;
+}
+
 function buildProductInput(body, partial) {
   const out = {};
   const errs = [];
@@ -186,18 +206,79 @@ function buildProductInput(body, partial) {
   return { out, errs };
 }
 
+/* ---------------- colours ---------------- */
+async function coloursByProduct(env, ids) {
+  const map = {};
+  if (!ids || !ids.length) return map;
+  const ph = ids.map(() => '?').join(',');
+  const { results } = await env.DB.prepare(
+    `SELECT id, product_id, name_ar, name_en, image FROM product_colors
+      WHERE product_id IN (${ph}) ORDER BY sort_order ASC, id ASC`
+  ).bind(...ids).all();
+  for (const r of results || []) {
+    if (!map[r.product_id]) map[r.product_id] = [];
+    map[r.product_id].push({ id: r.id, name_ar: r.name_ar, name_en: r.name_en || '', image: r.image || '' });
+  }
+  return map;
+}
+async function coloursForProduct(env, id) {
+  const { results } = await env.DB.prepare(
+    'SELECT id, name_ar, name_en, image FROM product_colors WHERE product_id = ? ORDER BY sort_order ASC, id ASC'
+  ).bind(id).all();
+  return (results || []).map(r => ({ id: r.id, name_ar: r.name_ar, name_en: r.name_en || '', image: r.image || '' }));
+}
+// Replace one product's colours with the list the panel sent: keep what stayed,
+// update names and photos, insert the new ones, delete the dropped ones, and
+// drop any photo that nothing points at any more.
+async function saveColors(env, productId, colors) {
+  const { results } = await env.DB.prepare(
+    'SELECT id, image FROM product_colors WHERE product_id = ?'
+  ).bind(productId).all();
+  const existing = {};
+  for (const r of results || []) existing[r.id] = r;
+  const keep = {};
+  let order = 0;
+  for (const c of colors) {
+    order++;
+    if (c.id && existing[c.id]) {
+      await env.DB.prepare(
+        'UPDATE product_colors SET name_ar = ?, name_en = ?, image = ?, sort_order = ? WHERE id = ? AND product_id = ?'
+      ).bind(c.name_ar, c.name_en || '', c.image || null, order, c.id, productId).run();
+      keep[c.id] = 1;
+      continue;
+    }
+    const id = 'c' + randomHex(4);
+    await env.DB.prepare(
+      'INSERT INTO product_colors (id, product_id, name_ar, name_en, image, sort_order) VALUES (?, ?, ?, ?, ?, ?)'
+    ).bind(id, productId, c.name_ar, c.name_en || '', c.image || null, order).run();
+    keep[id] = 1;
+  }
+  for (const id of Object.keys(existing)) {
+    if (keep[id]) continue;
+    await env.DB.prepare('DELETE FROM product_colors WHERE id = ?').bind(id).run();
+    if (existing[id].image) await dropImage(env, existing[id].image);
+  }
+}
+
 /* ---------------- route handlers ---------------- */
 async function publicProducts(env) {
   const { results } = await env.DB.prepare(
     'SELECT id, name_ar, name_en, desc_ar, desc_en, price, old_price, image FROM products WHERE visible = 1 ORDER BY sort_order ASC, id ASC'
   ).all();
-  const products = (results || []).map(r => ({
+  const rows = results || [];
+  const colours = await coloursByProduct(env, rows.map(r => r.id));
+  const products = rows.map(r => ({
     id: r.id,
     name: { ar: r.name_ar, en: r.name_en || r.name_ar },
     desc: { ar: r.desc_ar || '', en: r.desc_en || r.desc_ar || '' },
     price: r.price,
     oldPrice: r.old_price || null,
-    image: r.image
+    image: r.image,
+    colors: (colours[r.id] || []).map(c => ({
+      id: c.id,
+      name: { ar: c.name_ar, en: c.name_en || c.name_ar },
+      image: c.image || null
+    }))
   }));
   return json({ ok: true, count: products.length, products }, 200, {
     'cache-control': 'no-store',
@@ -209,7 +290,10 @@ async function adminList(env) {
   const { results } = await env.DB.prepare(
     'SELECT id, name_ar, name_en, desc_ar, desc_en, price, old_price, image, sort_order, visible FROM products ORDER BY sort_order ASC, id ASC'
   ).all();
-  return json({ ok: true, products: results || [], images: IMAGES });
+  const products = results || [];
+  const colours = await coloursByProduct(env, products.map(r => r.id));
+  for (const p of products) p.colors = colours[p.id] || [];
+  return json({ ok: true, products, images: IMAGES });
 }
 
 function hostAllowed(url) {
@@ -307,7 +391,9 @@ async function handleCreate(request, env) {
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).bind(id, out.name_ar, out.name_en || '', out.desc_ar || '', out.desc_en || '',
     out.price, out.old_price || null, out.image, sort, out.visible === undefined ? 1 : out.visible).run();
-  return json({ ok: true, id });
+  const colors = buildColorsInput(body.colors);
+  if (colors && colors.length) await saveColors(env, id, colors);
+  return json({ ok: true, id, colors: await coloursForProduct(env, id) });
 }
 
 async function handleUpdate(request, env, id) {
@@ -317,25 +403,36 @@ async function handleUpdate(request, env, id) {
   try { body = await request.json(); } catch { return fail(400, 'bad_json'); }
   const { out, errs } = buildProductInput(body, true);
   if (errs.length) return json({ ok: false, error: 'invalid', fields: errs }, 400);
+  const colors = buildColorsInput(body.colors);
   const fields = Object.keys(out);
-  if (!fields.length) return fail(400, 'nothing_to_update');
-  const price = out.price !== undefined ? out.price : existing.price;
-  const oldPrice = out.old_price !== undefined ? out.old_price : existing.old_price;
-  if (oldPrice != null && oldPrice <= price) { out.old_price = null; if (!fields.includes('old_price')) fields.push('old_price'); }
-  const sets = fields.map(f => `${f} = ?`).join(', ');
-  const vals = fields.map(f => out[f]);
-  await env.DB.prepare(`UPDATE products SET ${sets}, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id = ?`)
-    .bind(...vals, id).run();
+  if (!fields.length && !colors) return fail(400, 'nothing_to_update');
+  if (fields.length) {
+    const price = out.price !== undefined ? out.price : existing.price;
+    const oldPrice = out.old_price !== undefined ? out.old_price : existing.old_price;
+    if (oldPrice != null && oldPrice <= price) { out.old_price = null; if (!fields.includes('old_price')) fields.push('old_price'); }
+    const sets = fields.map(f => `${f} = ?`).join(', ');
+    const vals = fields.map(f => out[f]);
+    await env.DB.prepare(`UPDATE products SET ${sets}, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id = ?`)
+      .bind(...vals, id).run();
+  } else {
+    await env.DB.prepare("UPDATE products SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id = ?").bind(id).run();
+  }
+  if (colors) await saveColors(env, id, colors);
   const row = await env.DB.prepare('SELECT * FROM products WHERE id = ?').bind(id).first();
-  if (existing.image !== row.image) await dropImage(env, existing.image);
+  if (out.image !== undefined && existing.image !== row.image) await dropImage(env, existing.image);
+  row.colors = await coloursForProduct(env, id);
   return json({ ok: true, product: row });
 }
 
 async function handleDelete(env, id) {
   const existing = await env.DB.prepare('SELECT image FROM products WHERE id = ?').bind(id).first();
+  if (!existing) return fail(404, 'not_found');
+  const colours = await env.DB.prepare('SELECT image FROM product_colors WHERE product_id = ?').bind(id).all();
+  await env.DB.prepare('DELETE FROM product_colors WHERE product_id = ?').bind(id).run();
   const res = await env.DB.prepare('DELETE FROM products WHERE id = ?').bind(id).run();
   if (!res.meta || res.meta.changes === 0) return fail(404, 'not_found');
-  if (existing) await dropImage(env, existing.image);
+  await dropImage(env, existing.image);
+  for (const c of colours.results || []) if (c.image) await dropImage(env, c.image);
   return json({ ok: true, deleted: id });
 }
 
@@ -375,6 +472,17 @@ function orderCode() {
 function csvCell(v) {
   const s = String(v == null ? '' : v);
   return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+// The distinct colours a customer picked on one order, in the order they appear.
+function orderColours(itemsJson) {
+  let items = [];
+  try { items = JSON.parse(itemsJson) || []; } catch { items = []; }
+  const seen = [];
+  for (const it of items) {
+    const c = it && it.color ? String(it.color) : '';
+    if (c && seen.indexOf(c) < 0) seen.push(c);
+  }
+  return seen.join('، ');
 }
 function orderFilters(url) {
   const q = clean(url.searchParams.get('q'), 60);
@@ -435,14 +543,15 @@ async function handleOrderCreate(request, env) {
     const k = known[id];
     const price = k && k.price > 0 ? k.price : toPrice(it && it.price);
     const nm = (k && k.name_ar) || clean(it && it.name, 80);
+    const color = clean(it && it.color, 40);
     if (!price || !nm) continue;
-    items.push({ id, name: nm, price, qty, line: price * qty });
+    items.push({ id, name: nm, color: color || '', price, qty, line: price * qty });
   }
   if (!items.length) return json({ ok: false, error: 'invalid', fields: ['items'] }, 400);
 
   const total = items.reduce((a, i) => a + i.line, 0);
   const count = items.reduce((a, i) => a + i.qty, 0);
-  const summary = items.map(i => i.name + ' ×' + i.qty).join('، ');
+  const summary = items.map(i => i.name + (i.color ? ' — ' + i.color : '') + ' ×' + i.qty).join('، ');
 
   const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
   const now = Math.floor(Date.now() / 1000);
@@ -506,17 +615,17 @@ async function adminOrders(env, url) {
 async function adminOrdersCsv(env, url) {
   const { where, args } = orderFilters(url);
   const sql = `SELECT order_no, created_local, customer_name, phone, email, address, payment,
-      items_summary, items_count, total, status
+      items_json, items_summary, items_count, total, status
     FROM orders ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
     ORDER BY created_at DESC, id DESC LIMIT 5000`;
   const { results } = await env.DB.prepare(sql).bind(...args).all();
   const head = ['رقم الأوردر', 'التاريخ', 'الاسم', 'الموبايل', 'الإيميل', 'العنوان',
-    'طريقة الدفع', 'المنتجات', 'عدد القطع', 'الإجمالي (ج.م)', 'الحالة'];
+    'طريقة الدفع', 'المنتجات', 'الألوان', 'عدد القطع', 'الإجمالي (ج.م)', 'الحالة'];
   const lines = [head.map(csvCell).join(',')];
   for (const r of results || []) {
     lines.push([
       r.order_no, r.created_local, r.customer_name, r.phone, r.email || '', r.address || '',
-      PAY_AR[r.payment] || r.payment || '', r.items_summary, r.items_count, r.total,
+      PAY_AR[r.payment] || r.payment || '', r.items_summary, orderColours(r.items_json), r.items_count, r.total,
       ORDER_STATUS_AR[r.status] || r.status
     ].map(csvCell).join(','));
   }
@@ -581,8 +690,9 @@ async function sweepImages(env) {
   const cutoff = Math.floor(Date.now() / 1000) - 86400;
   try {
     await env.DB.prepare(
-      "DELETE FROM images WHERE created_at < ? AND id NOT IN " +
-      "(SELECT substr(image, 9) FROM products WHERE image LIKE 'api/img/%')"
+      "DELETE FROM images WHERE created_at < ? AND id NOT IN (" +
+      "SELECT substr(image, 9) FROM products WHERE image LIKE 'api/img/%' UNION " +
+      "SELECT substr(image, 9) FROM product_colors WHERE image LIKE 'api/img/%')"
     ).bind(cutoff).run();
   } catch { /* housekeeping only, never blocks an upload */ }
 }
@@ -590,7 +700,9 @@ async function sweepImages(env) {
 async function dropImage(env, ref) {
   if (!isUploadedImage(ref)) return;
   const id = ref.slice(UPLOAD_DIR.length);
-  const used = await env.DB.prepare('SELECT 1 FROM products WHERE image = ? LIMIT 1').bind(ref).first();
+  const used = await env.DB.prepare(
+    'SELECT 1 FROM products WHERE image = ? UNION ALL SELECT 1 FROM product_colors WHERE image = ? LIMIT 1'
+  ).bind(ref, ref).first();
   if (!used) await env.DB.prepare('DELETE FROM images WHERE id = ?').bind(id).run();
 }
 

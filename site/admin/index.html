@@ -161,6 +161,21 @@ a { color: var(--accent); }
 .upload-row { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-top: .6rem; }
 .upload-row .hint { margin: 0; }
 
+/* colours in the product editor */
+.colors { display: flex; flex-direction: column; gap: .55rem; margin-top: .45rem; }
+.colors .none { color: var(--muted); font-size: .86rem; margin: 0; }
+.color-row { display: flex; gap: .55rem; align-items: flex-start; border: 1px solid var(--line); border-radius: 10px; padding: .55rem; background: var(--surface-2); }
+.color-row .cimg { width: 58px; height: 58px; flex: none; border-radius: 8px; overflow: hidden; background: var(--surface); border: 1px solid var(--line); position: relative; }
+.color-row .cimg img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.color-row .cimg .fb { position: absolute; inset-inline: 0; bottom: 0; background: rgba(0,0,0,.55); color: #fff; font-size: .58rem; text-align: center; padding: 1px 0; }
+.color-row .cfields { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: .35rem; }
+.color-row .cfields input { min-height: 40px; padding: .45rem .6rem; }
+.color-row .cline { display: flex; flex-wrap: wrap; gap: .35rem; }
+.color-row .cline .btn { min-height: 34px; padding: .3rem .55rem; font-size: .84rem; }
+.color-row .cacts { display: flex; flex-direction: column; gap: .3rem; }
+.color-row .cacts .btn { min-height: 30px; min-width: 32px; padding: 0 .3rem; font-size: .9rem; line-height: 1; border-radius: 8px; }
+.chip.colors-chip { color: var(--info); border-color: color-mix(in srgb, var(--info) 40%, transparent); }
+
 /* tabs */
 .tabs { display: flex; gap: .3rem; background: var(--surface-2); border: 1px solid var(--line); border-radius: 12px; padding: .3rem; margin: .25rem 0 .9rem; }
 .tabs button { flex: 1; min-height: 44px; border: 1px solid transparent; border-radius: 9px; background: transparent; color: var(--muted); font-weight: 600; font-size: .95rem; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: .4rem; }
@@ -200,6 +215,7 @@ a { color: var(--accent); }
 .oline { display: flex; justify-content: space-between; gap: .75rem; padding: .45rem 0; border-bottom: 1px solid var(--line); font-size: .94rem; }
 .oline .ln { overflow-wrap: anywhere; }
 .oline .lp { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.oline .ocolor { display: inline-block; margin-inline-start: .45rem; font-size: .8rem; color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent); border-radius: 999px; padding: 0 .5rem; }
 .ototal { display: flex; justify-content: space-between; font-weight: 600; padding-top: .6rem; border-top: 1px solid var(--line); margin-top: .3rem; }
 .status-grid { display: grid; grid-template-columns: 1fr 1fr; gap: .5rem; }
 #order-sheet .sheet-body { padding-bottom: 2.5rem; }
@@ -394,6 +410,16 @@ a { color: var(--accent); }
           <span class="hint" id="upload-note" role="status" hidden></span>
         </div>
       </div>
+      <div class="field" id="colors-field">
+        <label>الألوان</label>
+        <span class="hint">كل لون يختاره العميل قبل ما يضيف للسلة، وبيوصل مع الأوردر. لو اللون مالوش صورة، بتظهر صورة المنتج.</span>
+        <div class="colors" id="colors-list"></div>
+        <div class="upload-row">
+          <button class="btn ghost small" type="button" id="color-add">＋ أضف لون</button>
+          <input id="color-file" type="file" accept="image/*" hidden>
+          <span class="hint" id="color-note" role="status" hidden></span>
+        </div>
+      </div>
       <div class="field" id="visible-field">
         <label for="f-visible">ظاهر في الموقع</label>
         <label class="hint" style="display:flex;gap:.5rem;align-items:center;font-weight:400">
@@ -430,7 +456,7 @@ a { color: var(--accent); }
 <script>
 (function () {
   'use strict';
-  var state = { images: [], products: [], editing: null, busy: false, tab: 'products', orders: [], counts: {}, order: null };
+  var state = { images: [], products: [], editing: null, busy: false, tab: 'products', orders: [], counts: {}, order: null, colors: [], colorUpload: -1 };
 
   function $(s) { return document.querySelector(s); }
   function esc(v) {
@@ -581,6 +607,7 @@ a { color: var(--accent); }
         '<div class="info">' +
           '<p class="nm">' + esc(p.name_ar) + '</p>' +
           '<div class="meta"><span class="price">' + money(p.price) + was + '</span>' +
+            ((p.colors && p.colors.length) ? '<span class="chip colors-chip">' + colorsChip(p.colors.length) + '</span>' : '') +
             (p.visible ? '' : '<span class="chip hidden-chip">مخفي</span>') +
             (p.desc_ar ? '<span>' + esc(p.desc_ar) + '</span>' : '') +
           '</div>' +
@@ -597,6 +624,11 @@ a { color: var(--accent); }
     }).join('');
   }
 
+  function colorsChip(n) {
+    if (n === 1) return 'لون واحد';
+    if (n === 2) return 'لونان';
+    return n + ' ألوان';
+  }
   function findProduct(id) {
     for (var i = 0; i < state.products.length; i++) if (state.products[i].id === id) return state.products[i];
     return null;
@@ -750,7 +782,8 @@ a { color: var(--accent); }
     $('#order-lines').innerHTML = '<h3 class="osec">المنتجات</h3>' +
       (o.items || []).map(function (it) {
         var line = it.line || (it.price * it.qty);
-        return '<div class="oline"><span class="ln">' + esc(it.name) + ' × ' + it.qty + '</span>' +
+        return '<div class="oline"><span class="ln">' + esc(it.name) + ' × ' + it.qty +
+          (it.color ? '<span class="ocolor">اللون: ' + esc(it.color) + '</span>' : '') + '</span>' +
           '<span class="lp">' + money(line) + '</span></div>';
       }).join('') +
       '<div class="ototal"><span>الإجمالي</span><span>' + money(o.total) + '</span></div>';
@@ -841,6 +874,13 @@ a { color: var(--accent); }
     if (picked && state.images.indexOf(picked) < 0) showUploaded(picked);
     $('#upload-note').hidden = true;
     $('#upload-note').textContent = '';
+    state.colors = p && p.colors ? p.colors.map(function (c) {
+      return { id: c.id || '', name_ar: c.name_ar || '', name_en: c.name_en || '', image: c.image || '' };
+    }) : [];
+    state.colorUpload = -1;
+    $('#color-note').hidden = true;
+    $('#color-note').textContent = '';
+    renderColors();
     $('#sheet').hidden = false;
     document.body.style.overflow = 'hidden';
     $('#f-name-ar').focus();
@@ -863,6 +903,81 @@ a { color: var(--accent); }
     Array.prototype.forEach.call($('#picker').children, function (c) { c.setAttribute('aria-pressed', 'false'); });
     b.setAttribute('aria-pressed', 'true');
   });
+  /* ---------- colours ---------- */
+  function renderColors() {
+    var box = $('#colors-list');
+    var mainImg = ($('#picker').querySelector('[aria-pressed="true"]') || {}).getAttribute
+      ? $('#picker').querySelector('[aria-pressed="true"]').getAttribute('data-img')
+      : '';
+    if (!state.colors.length) {
+      box.innerHTML = '<p class="none">مفيش ألوان لسه. دوس «أضف لون» علشان العميل يختار اللون.</p>';
+      return;
+    }
+    box.innerHTML = state.colors.map(function (c, i) {
+      var img = c.image || mainImg || '';
+      var fb = c.image ? '' : '<span class="fb">صورة المنتج</span>';
+      return '<div class="color-row" data-ci="' + i + '">' +
+        '<div class="cimg">' + (img ? '<img src="/' + esc(img) + '" alt="" loading="lazy">' : '') + fb + '</div>' +
+        '<div class="cfields">' +
+          '<input type="text" data-cf="name_ar" data-ci="' + i + '" maxlength="40" placeholder="اسم اللون بالعربي (مثال: أسود)" value="' + esc(c.name_ar) + '">' +
+          '<input type="text" data-cf="name_en" data-ci="' + i + '" maxlength="40" class="ltr" dir="ltr" placeholder="Colour in English (optional)" value="' + esc(c.name_en) + '">' +
+          '<div class="cline">' +
+            '<button class="btn ghost small" type="button" data-cact="img" data-ci="' + i + '">⬆ صورة للون</button>' +
+            (c.image ? '<button class="btn ghost small" type="button" data-cact="noimg" data-ci="' + i + '">صورة المنتج</button>' : '') +
+          '</div>' +
+        '</div>' +
+        '<div class="cacts">' +
+          '<button class="btn ghost small" type="button" data-cact="up" data-ci="' + i + '" aria-label="طلّع اللون" ' + (i === 0 ? 'disabled' : '') + '>↑</button>' +
+          '<button class="btn ghost small" type="button" data-cact="down" data-ci="' + i + '" aria-label="نزّل اللون" ' + (i === state.colors.length - 1 ? 'disabled' : '') + '>↓</button>' +
+          '<button class="btn ghost small danger" type="button" data-cact="del" data-ci="' + i + '" aria-label="شيل اللون">✕</button>' +
+        '</div>' +
+      '</div>';
+    }).join('');
+  }
+  $('#colors-list').addEventListener('input', function (e) {
+    var f = e.target.closest('[data-cf]');
+    if (!f) return;
+    var i = Number(f.getAttribute('data-ci'));
+    if (!state.colors[i]) return;
+    state.colors[i][f.getAttribute('data-cf')] = f.value;
+  });
+  $('#colors-list').addEventListener('click', function (e) {
+    var b = e.target.closest('[data-cact]');
+    if (!b) return;
+    var i = Number(b.getAttribute('data-ci'));
+    var c = state.colors[i];
+    if (!c) return;
+    var act = b.getAttribute('data-cact');
+    if (act === 'del') { state.colors.splice(i, 1); return renderColors(); }
+    if (act === 'up' && i > 0) { state.colors.splice(i - 1, 0, state.colors.splice(i, 1)[0]); return renderColors(); }
+    if (act === 'down' && i < state.colors.length - 1) { state.colors.splice(i + 1, 0, state.colors.splice(i, 1)[0]); return renderColors(); }
+    if (act === 'noimg') { c.image = ''; return renderColors(); }
+    if (act === 'img') { state.colorUpload = i; $('#color-file').click(); }
+  });
+  $('#color-add').addEventListener('click', function () {
+    if (state.colors.length >= 12) return toast('١٢ لون كفاية للساعة الواحدة', true);
+    state.colors.push({ id: '', name_ar: '', name_en: '', image: '' });
+    renderColors();
+    var inputs = $('#colors-list').querySelectorAll('[data-cf="name_ar"]');
+    if (inputs.length) inputs[inputs.length - 1].focus();
+  });
+  $('#color-file').addEventListener('change', function (e) {
+    var file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    var i = state.colorUpload;
+    state.colorUpload = -1;
+    if (!file || i < 0 || !state.colors[i]) return;
+    var note = $('#color-note');
+    note.hidden = false;
+    note.textContent = 'بنجهّز صورة اللون…';
+    uploadPhoto(file, note).then(function (path) {
+      if (!path) return;
+      state.colors[i].image = path;
+      note.textContent = 'اترفعت صورة اللون ✓';
+      renderColors();
+    }).catch(function () { /* uploadPhoto writes the reason in the note */ });
+  });
+
   /* ---------- a photo from the phone or the computer ---------- */
   var MAX_SIDE = 1600, TARGET_BYTES = 700000, HARD_BYTES = 1048576;
   function toBlob(canvas, quality) {
@@ -923,8 +1038,8 @@ a { color: var(--accent); }
     b.innerHTML = '<img src="/' + esc(path) + '" alt=""><span class="tick">✓</span>';
     $('#picker').insertBefore(b, $('#picker').firstChild);
   }
-  function uploadPhoto(file) {
-    var note = $('#upload-note'), btn = $('#upload-photo');
+  function uploadPhoto(file, noteEl) {
+    var note = noteEl || $('#upload-note'), btn = $('#upload-photo');
     note.hidden = false;
     note.textContent = 'بنجهّز الصورة…';
     btn.disabled = true;
@@ -941,21 +1056,23 @@ a { color: var(--accent); }
           });
         });
     }).then(function (data) {
-      showUploaded(data.path);
+      if (note === $('#upload-note')) showUploaded(data.path);
       note.textContent = 'اترفعت الصورة ✓';
+      return data.path;
     }).catch(function (err) {
       var code = err && err.message;
       note.textContent = code === 'too_large' ? 'الصورة كبيرة أوي. جرّب صورة أصغر.'
         : code === 'bad_type' ? 'الصيغة مش مدعومة. جرّب صورة JPG أو PNG.'
         : code === 'session' || code === 'auth_required' ? 'الجلسة انتهت. سجّل الدخول تاني.'
         : 'مش عارفين نرفع الصورة. جرّب تاني.';
-    }).then(function () { btn.disabled = false; });
+      throw err;
+    }).then(function (path) { btn.disabled = false; return path; }, function (err) { btn.disabled = false; throw err; });
   }
   $('#upload-photo').addEventListener('click', function () { $('#photo-file').click(); });
   $('#photo-file').addEventListener('change', function (e) {
     var file = e.target.files && e.target.files[0];
     e.target.value = '';
-    if (file) uploadPhoto(file);
+    if (file) uploadPhoto(file).catch(function () { /* the note already says why */ });
   });
 
   $('#sheet-close').addEventListener('click', closeSheet);
@@ -973,6 +1090,13 @@ a { color: var(--accent); }
     if (oldPrice !== null && (!oldPrice || oldPrice <= price)) return showMsg('#sheet-msg', 'السعر قبل الخصم لازم يكون أكبر من السعر، أو سيب الخانة فاضية.');
     if (!imgEl) return showMsg('#sheet-msg', 'اختار صورة للمنتج.');
 
+    var colors = [];
+    for (var ci = 0; ci < state.colors.length; ci++) {
+      var c = state.colors[ci];
+      var cn = (c.name_ar || '').trim();
+      if (!cn) return showMsg('#sheet-msg', 'كل لون لازم يكون ليه اسم بالعربي، أو شيله بـ ✕.');
+      colors.push({ id: c.id || '', name_ar: cn, name_en: (c.name_en || '').trim(), image: c.image || '' });
+    }
     var body = {
       name_ar: nameAr,
       name_en: $('#f-name-en').value.trim(),
@@ -981,7 +1105,8 @@ a { color: var(--accent); }
       price: price,
       old_price: oldPrice,
       image: imgEl.getAttribute('data-img'),
-      visible: $('#f-visible').checked ? 1 : 0
+      visible: $('#f-visible').checked ? 1 : 0,
+      colors: colors
     };
     var btn = $('#sheet-save');
     btn.disabled = true; btn.textContent = 'بنحفظ…';

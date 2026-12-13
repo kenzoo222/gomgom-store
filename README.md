@@ -12,8 +12,11 @@ than the price), the photo (chosen from the 11 store photos already in the repo)
 (hide/show without deleting), display order (↑/↓), add a new product, delete a product.
 Saved changes appear on the public page at the next load.
 
-Not included: uploading new photos, editing the hero/footer copy, extra admin accounts,
-self-service password reset.
+The editor also has a colours section: add a colour, name it in Arabic (English optional), give it its
+own photo from the device, reorder it with ↑/↓, or remove it with ✕. A colour with no photo shows the
+product's own photo. Colours are saved with the product when the owner presses حفظ.
+
+Not included: editing the hero/footer copy, extra admin accounts, self-service password reset.
 
 ## Layout
 
@@ -38,6 +41,21 @@ SameSite=Lax cookie (7 days); the HMAC key lives in `app_config` (`session_secre
 only answer on `gomgom-store.pages.dev` and localhost, and reject cross-origin writes. Failed
 logins are rate limited per IP.
 
+## Colours
+
+Each product can carry several colours (`product_colors`: name_ar, name_en, optional image, sort_order),
+one row per colour. On the public page every card shows the product's colours as chips; the visitor picks
+one before adding to the cart, and a colour with its own photo swaps the card and the product view to that
+photo. The cart line keeps the colour, so the same watch in two colours is two lines.
+
+The chosen colour travels with the order: it is stored on each item in `orders.items_json`, appears in
+`items_summary` (`... — أزرق ×1`), in the order detail in the panel, and in the CSV in its own `الألوان`
+column. A product with no colours behaves exactly as before.
+
+Photos are content-addressed and served from `/api/img/<sha256>.<ext>`. When a colour is removed, or its
+photo is replaced, or its product is deleted, the image row is deleted as soon as no product and no colour
+points at it; unreferenced uploads older than a day are swept on the next upload.
+
 ## Orders
 
 The public order form saves the order before WhatsApp opens: `POST /api/orders` (no auth)
@@ -60,6 +78,7 @@ Cairo wall-clock time so the date filters match what the owner sees.
 
 `npx wrangler d1 migrations apply gomgom-db --local` then `npx wrangler pages dev` for local work.
 Deploy with `npx wrangler pages deploy` (the Pages config file supplies the output dir and binding).
-To recover owner access, verify identity first and use an authorized database maintenance flow;
-never re-run `0002_seed.sql` against production. To hand the panel to a new owner, delete the
+To recover owner access, verify identity first and use an authorized database maintenance flow.
+`0002_seed.sql` is safe to re-run: it only fills an empty catalogue and never deletes or overwrites a
+product (it used to start with `DELETE FROM products;`, which could empty the shop when run by hand). To hand the panel to a new owner, delete the
 `owner` row and `session_secret`, then set a fresh `setup_digest`/`setup_expires`.
